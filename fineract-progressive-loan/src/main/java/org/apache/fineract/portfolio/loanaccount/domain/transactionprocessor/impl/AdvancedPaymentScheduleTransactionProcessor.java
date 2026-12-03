@@ -47,7 +47,6 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
@@ -220,6 +219,14 @@ public class AdvancedPaymentScheduleTransactionProcessor extends AbstractLoanRep
     public Pair<ChangedTransactionDetail, ProgressiveLoanInterestScheduleModel> reprocessProgressiveLoanTransactions(
             LocalDate disbursementDate, LocalDate targetDate, List<LoanTransaction> loanTransactions, MonetaryCurrency currency,
             List<LoanRepaymentScheduleInstallment> installments, Set<LoanCharge> charges) {
+        return reprocessProgressiveLoanTransactions(disbursementDate, targetDate, loanTransactions, currency, installments, charges,
+                Money.zero(currency));
+    }
+
+    // only for progressive loans
+    public Pair<ChangedTransactionDetail, ProgressiveLoanInterestScheduleModel> reprocessProgressiveLoanTransactions(
+            LocalDate disbursementDate, LocalDate targetDate, List<LoanTransaction> loanTransactions, MonetaryCurrency currency,
+            List<LoanRepaymentScheduleInstallment> installments, Set<LoanCharge> charges, Money amortizablePrincipalReduction) {
         final ChangedTransactionDetail changedTransactionDetail = new ChangedTransactionDetail();
         if (loanTransactions.isEmpty()) {
             return Pair.of(changedTransactionDetail, null);
@@ -254,6 +261,7 @@ public class AdvancedPaymentScheduleTransactionProcessor extends AbstractLoanRep
 
         ProgressiveTransactionCtx ctx = new ProgressiveTransactionCtx(currency, installments, charges, overpaymentHolder,
                 changedTransactionDetail, scheduleModel, Money.zero(currency), loan.getActiveLoanTermVariations(), loanChargeIdProcessed);
+        ctx.setAmortizablePrincipalReduction(amortizablePrincipalReduction);
 
         List<ChangeOperation> changeOperations = createSortedChangeList(loanTermVariations, loanTransactions, charges);
 
@@ -1545,8 +1553,10 @@ public class AdvancedPaymentScheduleTransactionProcessor extends AbstractLoanRep
                 processTransaction = transaction.copyTransactionPropertiesAndMappings();
                 ctx.getChangedTransactionDetail().addTransactionChange(new TransactionChangeData(transaction, processTransaction));
             }
-            processTransaction.setOverPayments(overpayment = MathUtil.minus(overpayment, processAmount));
-            overpaymentHolder.setMoneyObject(ctxOverpayment = MathUtil.minus(ctxOverpayment, processAmount));
+            overpayment = MathUtil.minus(overpayment, processAmount);
+            processTransaction.setOverPayments(overpayment);
+            ctxOverpayment = MathUtil.minus(ctxOverpayment, processAmount);
+            overpaymentHolder.setMoneyObject(ctxOverpayment);
 
             List<LoanTransactionToRepaymentScheduleMapping> transactionMappings = new ArrayList<>();
             Balances balances = new Balances(zero, zero, zero, zero);
@@ -1796,6 +1806,11 @@ public class AdvancedPaymentScheduleTransactionProcessor extends AbstractLoanRep
         }
 
         Money amortizableAmount = disbursementTransaction.getAmount(currency).minus(downPaymentAmount);
+        if (transactionCtx instanceof ProgressiveTransactionCtx progressiveTransactionCtx) {
+            // Interest Refund simulation: shrink only the amortizable part, keeping the down-payment installment
+            // matched to the real DOWN_PAYMENT transaction amount (see FINERACT-3014).
+            amortizableAmount = amortizableAmount.minus(progressiveTransactionCtx.consumeAmortizablePrincipalReduction(amortizableAmount));
+        }
         emiCalculator.addDisbursement(model, transactionDate, amortizableAmount);
         alignModelWithPaidAmounts(transactionCtx, loan, model, installments, transactionDate);
 
@@ -1865,6 +1880,11 @@ public class AdvancedPaymentScheduleTransactionProcessor extends AbstractLoanRep
         }
 
         Money amortizableAmount = disbursementTransaction.getAmount(currency).minus(downPaymentAmount);
+        if (transactionCtx instanceof ProgressiveTransactionCtx progressiveTransactionCtx) {
+            // Interest Refund simulation: shrink only the amortizable part, keeping the down-payment installment
+            // matched to the real DOWN_PAYMENT transaction amount (see FINERACT-3014).
+            amortizableAmount = amortizableAmount.minus(progressiveTransactionCtx.consumeAmortizablePrincipalReduction(amortizableAmount));
+        }
 
         recalculateRepaymentInstallmentsWithoutEMICalculation(disbursementTransaction, amortizableAmount, candidateRepaymentInstallments,
                 currency, installmentAmountInMultiplesOf);
@@ -1934,7 +1954,7 @@ public class AdvancedPaymentScheduleTransactionProcessor extends AbstractLoanRep
             final AtomicInteger installmentCounter = new AtomicInteger();
             final ILoanConfigurationDetails loanProductRelatedDetail = model.loanProductRelatedDetail();
 
-            List<LoanRepaymentScheduleInstallment> newInstallments = new LinkedList<>();
+            List<LoanRepaymentScheduleInstallment> newInstallments = new ArrayList<>();
 
             model.repaymentPeriods().forEach(rm -> {
                 LoanRepaymentScheduleInstallment installment = null;
@@ -2677,13 +2697,11 @@ public class AdvancedPaymentScheduleTransactionProcessor extends AbstractLoanRep
             amountToBePaid = loanCharge.getAmountOutstanding(transactionCtx.getCurrency());
         }
 
-        LocalDate startDate = loanTransaction.getLoan().getDisbursementDate();
-
         Money unprocessed = loanTransaction.getAmount(transactionCtx.getCurrency());
         int firstNormalInstallmentNumber = LoanRepaymentScheduleProcessingWrapper
                 .fetchFirstNormalInstallmentNumber(transactionCtx.getInstallments());
         for (final LoanRepaymentScheduleInstallment installment : transactionCtx.getInstallments()) {
-            boolean isDue = loanCharge.isDueInPeriod(startDate, installment.getDueDate(),
+            boolean isDue = loanCharge.isDueInPeriod(installment.getFromDate(), installment.getDueDate(),
                     installment.getInstallmentNumber().equals(firstNormalInstallmentNumber));
             if (isDue) {
                 Integer installmentNumber = installment.getInstallmentNumber();
